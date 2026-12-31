@@ -554,7 +554,7 @@ class FAT32Volume:
         buf = bytearray(self.fh.read(self.bytes_per_sector))
         struct.pack_into("<II", buf, 488, self.free_clusters, self.next_free)
         self._seek(pos)
-        self.fh.write(buf)
+        self.fh.write(bytes(buf))
 
     # -- FAT table operations -----------------------------------------------
 

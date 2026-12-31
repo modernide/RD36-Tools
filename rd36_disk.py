@@ -594,7 +594,7 @@ class WindowsRawDiskHandle:
         while done < total:
             take = min(self._max_xfer, total - done)
             cur_off = aligned_start + done
-            ctypes.memmove(self._aligned_buf, data[done : done + take], take)
+            ctypes.memmove(self._aligned_buf, bytes(data[done : done + take]), take)
             wrote = wintypes.DWORD(0)
             if self._use_overlapped:
                 ov = self._make_overlapped(cur_off)
@@ -910,7 +910,7 @@ class ScsiPassThroughDiskHandle:
             nblocks = min(max_blocks, total_blocks - done_blocks)
             byte_off = done_blocks * SECTOR_SIZE
             byte_len = nblocks * SECTOR_SIZE
-            ctypes.memmove(self._aligned_buf, data[byte_off : byte_off + byte_len], byte_len)
+            ctypes.memmove(self._aligned_buf, bytes(data[byte_off : byte_off + byte_len]), byte_len)
             ok, err, st, sense = self._scsi_cmd_rw(
                 0x2A, start_lba + done_blocks, nblocks, _SCSI_IOCTL_DATA_OUT, self._aligned_buf
             )

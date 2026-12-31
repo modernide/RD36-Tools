@@ -57,7 +57,7 @@ from rd36_scraper import (
     download_thumbnail,
 )
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _log = get_logger("cli")
 
