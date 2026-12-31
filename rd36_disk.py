@@ -1,0 +1,1502 @@
+"""RD36 Tools - Disk/image detection, backup/flash, and XML config helpers."""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from typing import BinaryIO, Callable, Dict, List, Optional, Tuple
+
+from rd36_fat32 import (
+    SECTOR_SIZE,
+    DiskLayout,
+    FAT32Volume,
+    parse_disk_layout,
+    toggle_gpt_signature,
+)
+from rd36_log import get_logger
+
+_log = get_logger("disk")
+
+CHUNK_SIZE = 4 * 1024 * 1024       # 4 MiB for regular image files
+RAW_CHUNK_SIZE = 1 * 1024 * 1024   # 1 MiB for USB/SD card readers (avoids transfer limit errors)
+
+ROM_EXTENSIONS = {
+    ".zip", ".7z", ".rar",
+    ".nes", ".unf", ".unif", ".fds",
+    ".sfc", ".smc", ".swc", ".fig", ".bs",
+    ".gb", ".gbc", ".gba", ".sgb", ".min",
+    ".n64", ".z64", ".v64", ".ndd",
+    ".nds", ".dsi",
+    ".md", ".gen", ".smd", ".bin", ".gg", ".sms", ".sg", ".32x",
+    ".pce", ".sgx",
+    ".chd", ".pbp", ".cue", ".iso", ".cso", ".img", ".m3u", ".gdi", ".cdi",
+    ".a26", ".a52", ".a78", ".lnx", ".st", ".stx", ".atr", ".xex", ".car",
+    ".ngp", ".ngc", ".ws", ".wsc", ".vb", ".vec", ".col", ".int",
+    ".mx1", ".mx2", ".rom", ".dsk", ".dim", ".hdf",
+    ".p8", ".png", ".tic", ".easyrpg", ".scummvm", ".dosz", ".exe", ".com", ".bat",
+}
+
+IMAGE_DIR_CANDIDATES = ("downloaded_images", "images", "image", "snap", "media")
+
+
+def is_admin() -> bool:
+    if os.name != "nt":
+        return os.geteuid() == 0
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def format_bytes(num: int) -> str:
+    n = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024.0 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TiB"
+
+
+@dataclasses.dataclass
+class TargetInfo:
+    path: str
+    is_device: bool
+    label: str
+    size: int
+    bus_type: str = "File"
+
+
+def list_image_files(folder: str) -> List[TargetInfo]:
+    out: List[TargetInfo] = []
+    if not os.path.isdir(folder):
+        return out
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+        if os.path.isfile(full) and name.lower().endswith((".img", ".dd", ".bin")):
+            sz = os.path.getsize(full)
+            out.append(TargetInfo(path=full, is_device=False, label=name, size=sz, bus_type="Image"))
+    return out
+
+
+def list_removable_disks() -> List[TargetInfo]:
+    """Enumerate ONLY USB / SD removable disks on Windows (never OS/SATA/NVMe)."""
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        "Get-Disk | Where-Object { ($_.BusType -eq 'USB' -or $_.BusType -eq 'SD') "
+        "-and -not $_.IsBoot -and -not $_.IsSystem } "
+        "| Select-Object Number, FriendlyName, Size, BusType "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        data = json.loads(res.stdout)
+        if isinstance(data, dict):
+            data = [data]
+        disks: List[TargetInfo] = []
+        for item in data:
+            num = int(item["Number"])
+            sz = int(item.get("Size") or 0)
+            name = str(item.get("FriendlyName") or f"Disk {num}")
+            bus = str(item.get("BusType") or "USB")
+            disks.append(
+                TargetInfo(
+                    path=rf"\\.\PhysicalDrive{num}",
+                    is_device=True,
+                    label=f"Disk {num}: {name} ({bus})",
+                    size=sz,
+                    bus_type=bus,
+                )
+            )
+        return disks
+    except Exception:
+        return []
+
+
+def _get_windows_disk_numbers(path: str) -> Optional[int]:
+    m = re.match(r"^\\\\\.\\PhysicalDrive(\d+)$", path, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def get_disk_volumes(disk_number: int) -> List[str]:
+    """Return Windows drive letters currently mounted on a physical disk."""
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        f"Get-Partition -DiskNumber {disk_number} -ErrorAction SilentlyContinue "
+        "| Where-Object { $_.DriveLetter } | Select-Object -ExpandProperty DriveLetter"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+# Win32 constants for raw disk I/O
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_FILE_FLAG_NO_BUFFERING = 0x20000000
+_FILE_FLAG_WRITE_THROUGH = 0x80000000
+_MEM_COMMIT = 0x1000
+_MEM_RESERVE = 0x2000
+_MEM_RELEASE = 0x8000
+_PAGE_READWRITE = 0x04
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_FILE_BEGIN = 0
+_ERROR_INVALID_FUNCTION = 1
+_ERROR_WRITE_PROTECT = 19
+_ERROR_INVALID_PARAMETER = 87
+
+
+class WriteProtectError(PermissionError):
+    """Raised explicitly when IOCTL_DISK_IS_WRITABLE reports ERROR_WRITE_PROTECT."""
+
+
+class RawIOError(Exception):
+    """Win32 raw disk I/O error (avoids Python turning errno=1 into PermissionError)."""
+
+    def __init__(self, winerror: int, msg: str):
+        super().__init__(f"[WinError {winerror}] {msg}")
+        self.winerror = winerror
+        self.errno = winerror
+
+_FSCTL_LOCK_VOLUME = 0x00090018
+_FSCTL_UNLOCK_VOLUME = 0x0009001C
+_FSCTL_DISMOUNT_VOLUME = 0x00090020
+_IOCTL_DISK_IS_WRITABLE = 0x00070024
+_IOCTL_DISK_DELETE_DRIVE_LAYOUT = 0x0007C100
+_IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
+_IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+_IOCTL_SCSI_PASS_THROUGH = 0x0004D004
+_IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x0004D014
+_SCSI_IOCTL_DATA_OUT = 0
+_SCSI_IOCTL_DATA_IN = 1
+_SCSI_IOCTL_DATA_UNSPECIFIED = 2
+_SCSI_SENSE_LEN = 32
+_SCSI_MAX_CHUNK = 256 * 1024  # 256 KiB (512 sectors) - safe under Alcorlink's 512 KiB max_xfer
+
+
+class _SCSI_PASS_THROUGH_DIRECT(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_uint16),
+        ("ScsiStatus", ctypes.c_uint8),
+        ("PathId", ctypes.c_uint8),
+        ("TargetId", ctypes.c_uint8),
+        ("Lun", ctypes.c_uint8),
+        ("CdbLength", ctypes.c_uint8),
+        ("SenseInfoLength", ctypes.c_uint8),
+        ("DataIn", ctypes.c_uint8),
+        ("DataTransferLength", ctypes.c_uint32),
+        ("TimeOutValue", ctypes.c_uint32),
+        ("DataBuffer", ctypes.c_void_p),
+        ("SenseInfoOffset", ctypes.c_uint32),
+        ("Cdb", ctypes.c_uint8 * 16),
+    ]
+
+
+class _SPTD_WITH_SENSE(ctypes.Structure):
+    _fields_ = [
+        ("sptd", _SCSI_PASS_THROUGH_DIRECT),
+        ("SenseBuf", ctypes.c_uint8 * _SCSI_SENSE_LEN),
+    ]
+
+
+def _fmt_scsi_sense(sense: bytes) -> str:
+    if len(sense) >= 14 and sense[0] in (0x70, 0x71):
+        return f"SK={sense[2] & 0x0F:#x} ASC={sense[12]:#04x} ASCQ={sense[13]:#04x}"
+    return sense[:16].hex()
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
+def _get_disk_path(disk_number: int) -> Optional[str]:
+    """Return Windows device interface path (e.g. \\\\?\\ampstor#...) for a disk."""
+    if os.name != "nt":
+        return None
+    ps_cmd = f"(Get-Disk -Number {disk_number} -ErrorAction SilentlyContinue).Path"
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        p = res.stdout.strip()
+        return p if p.startswith("\\\\?\\") else None
+    except Exception:
+        return None
+
+
+def _get_disk_volume_paths(disk_number: int) -> List[str]:
+    """Return all volume device paths (drive letters AND unlettered Volume GUIDs) on a disk."""
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        f"$p = Get-Partition -DiskNumber {disk_number} -ErrorAction SilentlyContinue; "
+        "if ($p) { "
+        "  $p | ForEach-Object { "
+        "    if ($_.DriveLetter) { '\\\\.\\' + $_.DriveLetter + ':' }; "
+        "    if ($_.AccessPaths) { $_.AccessPaths | ForEach-Object { $_.TrimEnd('\\') } } "
+        "  } | Select-Object -Unique "
+        "}"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = []
+        for ln in res.stdout.splitlines():
+            s = ln.strip()
+            if s.startswith("\\\\.\\") or s.startswith("\\\\?\\Volume{"):
+                out.append(s)
+        return out
+    except Exception:
+        return []
+
+
+def _query_adapter_max_transfer(k32, handle) -> Optional[int]:
+    """Query STORAGE_ADAPTER_DESCRIPTOR.MaximumTransferLength (bytes)."""
+    import struct
+    from ctypes import wintypes
+
+    query = struct.pack("<III", 1, 0, 0)  # StorageAdapterProperty, PropertyStandardQuery
+    out_buf = ctypes.create_string_buffer(64)
+    ret = wintypes.DWORD(0)
+    ok = k32.DeviceIoControl(
+        handle,
+        _IOCTL_STORAGE_QUERY_PROPERTY,
+        query,
+        len(query),
+        out_buf,
+        len(out_buf),
+        ctypes.byref(ret),
+        None,
+    )
+    if ok and ret.value >= 20:
+        _, _, max_xfer, _, _ = struct.unpack_from("<IIIII", out_buf.raw, 0)
+        if 512 <= max_xfer <= 64 * 1024 * 1024:
+            return max_xfer
+    return None
+
+
+def _check_disk_writable(k32, handle) -> Tuple[bool, Optional[int]]:
+    from ctypes import wintypes
+
+    ret = wintypes.DWORD(0)
+    ok = k32.DeviceIoControl(
+        handle, _IOCTL_DISK_IS_WRITABLE, None, 0, None, 0, ctypes.byref(ret), None
+    )
+    if ok:
+        return True, None
+    return False, ctypes.get_last_error()
+
+
+def _setup_win32_k32():
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.SetFilePointerEx.restype = wintypes.BOOL
+    k32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    k32.WriteFile.restype = wintypes.BOOL
+    k32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    k32.FlushFileBuffers.restype = wintypes.BOOL
+    k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.VirtualAlloc.restype = wintypes.LPVOID
+    k32.VirtualAlloc.argtypes = [wintypes.LPVOID, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    k32.VirtualFree.restype = wintypes.BOOL
+    k32.VirtualFree.argtypes = [wintypes.LPVOID, ctypes.c_size_t, wintypes.DWORD]
+    return k32
+
+
+class WindowsRawDiskHandle:
+    """Native Win32 raw I/O wrapper for `\\.\PhysicalDriveN` and device paths.
+
+    Uses CreateFileW + VirtualAlloc + Lock/Dismount Volume + multi-strategy flags
+    (unbuffered write-through -> write-through -> buffered -> exclusive -> OVERLAPPED)
+    plus automatic chunk-size stepping and stale-layout clearing on stubborn USB/PCIe
+    SD card readers (such as Alcorlink ampstor).
+    """
+
+    def __init__(
+        self,
+        path: str,
+        writable: bool = False,
+        size: int = 0,
+        flags: Optional[int] = None,
+        share_mode: int = _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        use_overlapped_offset: bool = False,
+        lock_volumes: bool = True,
+        vol_paths_override: Optional[List[str]] = None,
+    ):
+        from ctypes import wintypes
+
+        self.path = path
+        self.writable = writable
+        self.size = size
+        self._pos = 0
+        self._handle = None
+        self._vol_handles: List[int] = []
+        self._k32 = _setup_win32_k32()
+        self._use_overlapped = use_overlapped_offset
+        self._open_flags = (
+            (_FILE_FLAG_WRITE_THROUGH | _FILE_FLAG_NO_BUFFERING) if flags is None else flags
+        )
+        self._max_xfer = RAW_CHUNK_SIZE
+        self._aligned_buf_size = 4 * 1024 * 1024
+        self._aligned_buf = self._k32.VirtualAlloc(
+            None, self._aligned_buf_size, _MEM_COMMIT | _MEM_RESERVE, _PAGE_READWRITE
+        )
+        if not self._aligned_buf:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"VirtualAlloc failed: {ctypes.FormatError(err)}")
+
+        # Lock & dismount any mounted volumes (lettered or Volume GUID) before writing
+        if writable and lock_volumes:
+            if vol_paths_override is not None:
+                vpaths = vol_paths_override
+            else:
+                disk_num = _get_windows_disk_numbers(path)
+                vpaths = []
+                if disk_num is not None:
+                    vpaths = _get_disk_volume_paths(disk_num)
+                    if not vpaths:
+                        vpaths = [rf"\\.\{lt}:" for lt in get_disk_volumes(disk_num)]
+                for vpath in vpaths:
+                    vh = self._k32.CreateFileW(
+                        vpath,
+                        _GENERIC_READ | _GENERIC_WRITE,
+                        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                        None,
+                        _OPEN_EXISTING,
+                        0,
+                        None,
+                    )
+                    if vh and vh != _INVALID_HANDLE_VALUE:
+                        ret = wintypes.DWORD(0)
+                        locked = False
+                        for _ in range(3):
+                            if self._k32.DeviceIoControl(
+                                vh, _FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+                            ):
+                                locked = True
+                                break
+                            time.sleep(0.25)
+                        self._k32.DeviceIoControl(
+                            vh, _FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+                        )
+                        if locked:
+                            self._vol_handles.append(vh)
+                        else:
+                            self._k32.CloseHandle(vh)
+                        _log.debug(
+                            "volume %s lock=%s dismount=attempted",
+                            vpath, locked,
+                        )
+
+        access = _GENERIC_READ | (_GENERIC_WRITE if writable else 0)
+        h = self._k32.CreateFileW(
+            path,
+            access,
+            share_mode,
+            None,
+            _OPEN_EXISTING,
+            self._open_flags,
+            None,
+        )
+        if not h or h == _INVALID_HANDLE_VALUE:
+            err = ctypes.get_last_error()
+            if flags is None:
+                # Fallback to buffered mode if driver rejects NO_BUFFERING / WRITE_THROUGH
+                for fb_flags in (_FILE_FLAG_WRITE_THROUGH, 0):
+                    h = self._k32.CreateFileW(
+                        path, access, share_mode, None, _OPEN_EXISTING, fb_flags, None
+                    )
+                    if h and h != _INVALID_HANDLE_VALUE:
+                        self._open_flags = fb_flags
+                        break
+            if not h or h == _INVALID_HANDLE_VALUE:
+                err2 = ctypes.get_last_error()
+                self._release_resources()
+                raise OSError(
+                    err2,
+                    f"CreateFileW({path}) failed: {ctypes.FormatError(err2)} "
+                    f"(initial: {ctypes.FormatError(err)})",
+                )
+        self._handle = h
+        _log.info(
+            "opened raw handle path=%s writable=%s flags=%#x share=%#x ov=%s size=%d",
+            path, writable, self._open_flags, share_mode, use_overlapped_offset, size,
+        )
+
+        # Respect adapter maximum transfer length if reported by driver
+        adapter_max = _query_adapter_max_transfer(self._k32, self._handle)
+        _log.debug("adapter MaximumTransferLength=%s", adapter_max)
+        if adapter_max and adapter_max < self._max_xfer:
+            # Round down to sector multiple (minimum 512 bytes)
+            self._max_xfer = max(SECTOR_SIZE, (adapter_max // SECTOR_SIZE) * SECTOR_SIZE)
+
+        # Check write-protect status early when opening writable
+        if writable:
+            ok_w, w_err = _check_disk_writable(self._k32, self._handle)
+            _log.debug("IOCTL_DISK_IS_WRITABLE ok=%s err=%s", ok_w, w_err)
+            if not ok_w and w_err == _ERROR_WRITE_PROTECT:
+                self._release_resources()
+                raise WriteProtectError(
+                    "SD card or card reader is WRITE-PROTECTED (check the physical Lock switch "
+                    "on the adapter, or the card may have locked itself read-only)."
+                )
+
+    def delete_drive_layout(self) -> Tuple[bool, Optional[int]]:
+        """Clear stale partition table (like diskpart clean) via IOCTL_DISK_DELETE_DRIVE_LAYOUT."""
+        from ctypes import wintypes
+
+        if not self.writable or not self._handle:
+            return False, None
+        ret = wintypes.DWORD(0)
+        ok = self._k32.DeviceIoControl(
+            self._handle, _IOCTL_DISK_DELETE_DRIVE_LAYOUT, None, 0, None, 0, ctypes.byref(ret), None
+        )
+        err = None if ok else ctypes.get_last_error()
+        self._k32.DeviceIoControl(
+            self._handle, _IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
+        )
+        return bool(ok), err
+
+    def try_lock_self(self) -> bool:
+        from ctypes import wintypes
+
+        ret = wintypes.DWORD(0)
+        ok = self._k32.DeviceIoControl(
+            self._handle, _FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+        )
+        if ok:
+            self._k32.DeviceIoControl(
+                self._handle, _FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+            )
+        return bool(ok)
+
+    def _ensure_buf(self, size: int) -> None:
+        if size <= self._aligned_buf_size:
+            return
+        new_sz = ((size + 4095) // 4096) * 4096
+        new_buf = self._k32.VirtualAlloc(None, new_sz, _MEM_COMMIT | _MEM_RESERVE, _PAGE_READWRITE)
+        if not new_buf:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"VirtualAlloc({new_sz}) failed: {ctypes.FormatError(err)}")
+        self._k32.VirtualFree(self._aligned_buf, 0, _MEM_RELEASE)
+        self._aligned_buf = new_buf
+        self._aligned_buf_size = new_sz
+
+    def _win_seek(self, pos: int) -> None:
+        new_pos = ctypes.c_longlong(0)
+        if not self._k32.SetFilePointerEx(self._handle, pos, ctypes.byref(new_pos), _FILE_BEGIN):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"SetFilePointerEx({pos}) failed: {ctypes.FormatError(err)}")
+
+    def _make_overlapped(self, pos: int) -> _OVERLAPPED:
+        ov = _OVERLAPPED()
+        ov.Offset = pos & 0xFFFFFFFF
+        ov.OffsetHigh = (pos >> 32) & 0xFFFFFFFF
+        return ov
+
+    def _win_read_aligned(self, aligned_start: int, aligned_len: int) -> bytes:
+        from ctypes import wintypes
+
+        self._ensure_buf(min(aligned_len, self._max_xfer))
+        out = bytearray()
+        done = 0
+        while done < aligned_len:
+            take = min(self._max_xfer, aligned_len - done)
+            cur_off = aligned_start + done
+            got = wintypes.DWORD(0)
+            if self._use_overlapped:
+                ov = self._make_overlapped(cur_off)
+                ok = self._k32.ReadFile(self._handle, self._aligned_buf, take, ctypes.byref(got), ctypes.byref(ov))
+            else:
+                self._win_seek(cur_off)
+                ok = self._k32.ReadFile(self._handle, self._aligned_buf, take, ctypes.byref(got), None)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in (_ERROR_INVALID_PARAMETER, _ERROR_INVALID_FUNCTION) and self._max_xfer > SECTOR_SIZE:
+                    self._max_xfer = max(SECTOR_SIZE, self._max_xfer // 2)
+                    continue
+                raise RawIOError(err, f"ReadFile failed at offset {cur_off}: {ctypes.FormatError(err)}")
+            if got.value == 0:
+                break
+            out.extend(ctypes.string_at(self._aligned_buf, got.value))
+            done += got.value
+        return bytes(out)
+
+    def _win_write_aligned(self, aligned_start: int, data: bytes) -> int:
+        from ctypes import wintypes
+
+        total = len(data)
+        self._ensure_buf(min(total, self._max_xfer))
+        done = 0
+        while done < total:
+            take = min(self._max_xfer, total - done)
+            cur_off = aligned_start + done
+            ctypes.memmove(self._aligned_buf, data[done : done + take], take)
+            wrote = wintypes.DWORD(0)
+            if self._use_overlapped:
+                ov = self._make_overlapped(cur_off)
+                ok = self._k32.WriteFile(self._handle, self._aligned_buf, take, ctypes.byref(wrote), ctypes.byref(ov))
+            else:
+                self._win_seek(cur_off)
+                ok = self._k32.WriteFile(self._handle, self._aligned_buf, take, ctypes.byref(wrote), None)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in (_ERROR_INVALID_PARAMETER, _ERROR_INVALID_FUNCTION) and self._max_xfer > SECTOR_SIZE:
+                    old_x = self._max_xfer
+                    self._max_xfer = max(SECTOR_SIZE, self._max_xfer // 2)
+                    _log.debug("WriteFile err=%d at off=%d, stepping chunk %d -> %d", err, cur_off, old_x, self._max_xfer)
+                    continue
+                _log.warning("WriteFile failed path=%s off=%d len=%d err=%d (%s)", self.path, cur_off, take, err, ctypes.FormatError(err).strip())
+                raise RawIOError(err, f"WriteFile failed at offset {cur_off}: {ctypes.FormatError(err)}")
+            if wrote.value == 0:
+                raise OSError(f"WriteFile wrote 0 bytes at offset {cur_off}.")
+            done += wrote.value
+        return done
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            new_pos = offset
+        elif whence == 1:
+            new_pos = self._pos + offset
+        elif whence == 2:
+            if self.size <= 0:
+                raise OSError("Unknown raw disk size for SEEK_END.")
+            new_pos = self.size + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if new_pos < 0:
+            raise ValueError(f"Negative seek offset: {new_pos}")
+        self._pos = new_pos
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        if n < 0:
+            n = max(0, self.size - self._pos) if self.size else SECTOR_SIZE
+        aligned_start = (self._pos // SECTOR_SIZE) * SECTOR_SIZE
+        delta = self._pos - aligned_start
+        total_need = delta + n
+        aligned_len = ((total_need + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+        raw = self._win_read_aligned(aligned_start, aligned_len)
+        out = raw[delta : delta + n]
+        self._pos += len(out)
+        return out
+
+    def write(self, data: bytes) -> int:
+        if not self.writable:
+            raise OSError("Raw disk opened read-only.")
+        if not data:
+            return 0
+        n = len(data)
+        aligned_start = (self._pos // SECTOR_SIZE) * SECTOR_SIZE
+        delta = self._pos - aligned_start
+        if delta == 0 and (n % SECTOR_SIZE == 0):
+            written = self._win_write_aligned(aligned_start, data)
+            self._pos += written
+            return written
+
+        # Read-modify-write boundary sectors so non-aligned writes stay valid
+        total_span = delta + n
+        aligned_len = ((total_span + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+        buf = bytearray(self._win_read_aligned(aligned_start, aligned_len))
+        if len(buf) < aligned_len:
+            buf.extend(b"\x00" * (aligned_len - len(buf)))
+        buf[delta : delta + n] = data
+        self._win_write_aligned(aligned_start, bytes(buf))
+        self._pos += n
+        return n
+
+    def flush(self) -> None:
+        if self.writable and self._handle:
+            self._k32.FlushFileBuffers(self._handle)
+
+    def _release_resources(self) -> None:
+        from ctypes import wintypes
+
+        if self._handle:
+            if self.writable:
+                self._k32.FlushFileBuffers(self._handle)
+                ret = wintypes.DWORD(0)
+                self._k32.DeviceIoControl(
+                    self._handle, _IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
+                )
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+        for vh in self._vol_handles:
+            ret = wintypes.DWORD(0)
+            self._k32.DeviceIoControl(vh, _FSCTL_UNLOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None)
+            self._k32.CloseHandle(vh)
+        self._vol_handles.clear()
+        if self._aligned_buf:
+            self._k32.VirtualFree(self._aligned_buf, 0, _MEM_RELEASE)
+            self._aligned_buf = None
+
+    def close(self) -> None:
+        self._release_resources()
+
+    def __enter__(self) -> "WindowsRawDiskHandle":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+class ScsiPassThroughDiskHandle:
+    """Raw Windows disk reader/writer using IOCTL_SCSI_PASS_THROUGH_DIRECT (READ/WRITE(10)).
+
+    Bypasses broken miniport/disk.sys IRP_MJ_WRITE handlers (like Alcorlink ampstor
+    PCIe SD card readers that return ERROR_INVALID_FUNCTION on WriteFile).
+    """
+
+    def __init__(
+        self,
+        path: str,
+        writable: bool = False,
+        size: int = 0,
+        vol_paths_override: Optional[List[str]] = None,
+    ):
+        from ctypes import wintypes
+
+        self.path = path
+        self.writable = writable
+        self.size = size
+        self._pos = 0
+        self._handle = None
+        self._vol_handles: List[int] = []
+        self._k32 = _setup_win32_k32()
+        self._max_xfer = _SCSI_MAX_CHUNK
+        self._aligned_buf_size = 512 * 1024
+        self._aligned_buf = self._k32.VirtualAlloc(
+            None, self._aligned_buf_size, _MEM_COMMIT | _MEM_RESERVE, _PAGE_READWRITE
+        )
+        if not self._aligned_buf:
+            err = ctypes.get_last_error()
+            raise RawIOError(err, f"VirtualAlloc failed: {ctypes.FormatError(err)}")
+
+        if writable:
+            if vol_paths_override is not None:
+                vpaths = vol_paths_override
+            else:
+                disk_num = _get_windows_disk_numbers(path)
+                vpaths = []
+                if disk_num is not None:
+                    vpaths = _get_disk_volume_paths(disk_num)
+                    if not vpaths:
+                        vpaths = [rf"\\.\{lt}:" for lt in get_disk_volumes(disk_num)]
+            for vpath in vpaths:
+                vh = self._k32.CreateFileW(
+                    vpath,
+                    _GENERIC_READ | _GENERIC_WRITE,
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                    None,
+                    _OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if vh and vh != _INVALID_HANDLE_VALUE:
+                    ret = wintypes.DWORD(0)
+                    locked = False
+                    for _ in range(3):
+                        if self._k32.DeviceIoControl(
+                            vh, _FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+                        ):
+                            locked = True
+                            break
+                        time.sleep(0.25)
+                    self._k32.DeviceIoControl(
+                        vh, _FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(ret), None
+                    )
+                    if locked:
+                        self._vol_handles.append(vh)
+                    else:
+                        self._k32.CloseHandle(vh)
+                    _log.debug("SCSI volume %s lock=%s dismount=attempted", vpath, locked)
+
+        access = _GENERIC_READ | (_GENERIC_WRITE if writable else 0)
+        h = self._k32.CreateFileW(
+            path,
+            access,
+            _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+            None,
+            _OPEN_EXISTING,
+            0,
+            None,
+        )
+        if not h or h == _INVALID_HANDLE_VALUE:
+            err = ctypes.get_last_error()
+            self._release_resources()
+            raise RawIOError(err, f"CreateFileW({path}) failed: {ctypes.FormatError(err)}")
+        self._handle = h
+
+        adapter_max = _query_adapter_max_transfer(self._k32, self._handle)
+        if adapter_max and adapter_max < self._max_xfer:
+            self._max_xfer = max(SECTOR_SIZE, (adapter_max // SECTOR_SIZE) * SECTOR_SIZE)
+        # Keep safe margin below adapter max transfer (e.g. 256 KiB when max_xfer=512 KiB)
+        if adapter_max and self._max_xfer == adapter_max and adapter_max > 64 * 1024:
+            self._max_xfer = max(SECTOR_SIZE, ((adapter_max // 2) // SECTOR_SIZE) * SECTOR_SIZE)
+        _log.info(
+            "opened SCSI pass-through handle path=%s writable=%s adapter_max=%s chunk=%d",
+            path, writable, adapter_max, self._max_xfer,
+        )
+
+        if writable:
+            ok_w, w_err = _check_disk_writable(self._k32, self._handle)
+            _log.debug("SCSI IOCTL_DISK_IS_WRITABLE ok=%s err=%s", ok_w, w_err)
+            if not ok_w and w_err == _ERROR_WRITE_PROTECT:
+                self._release_resources()
+                raise WriteProtectError(
+                    "SD card or card reader is WRITE-PROTECTED (check the physical Lock switch)."
+                )
+
+    def _scsi_cmd_rw(self, opcode: int, lba: int, block_count: int, data_in: int, buf_ptr: int) -> Tuple[bool, int, int, str]:
+        from ctypes import wintypes
+
+        if lba < 0 or lba > 0xFFFFFFFF:
+            raise RawIOError(_ERROR_INVALID_PARAMETER, f"LBA out of 32-bit WRITE(10) range: {lba}")
+        if block_count <= 0 or block_count > 0xFFFF:
+            raise RawIOError(_ERROR_INVALID_PARAMETER, f"Invalid SCSI block count: {block_count}")
+
+        ws = _SPTD_WITH_SENSE()
+        ctypes.memset(ctypes.byref(ws), 0, ctypes.sizeof(ws))
+        s = ws.sptd
+        s.Length = ctypes.sizeof(_SCSI_PASS_THROUGH_DIRECT)
+        s.CdbLength = 10
+        s.SenseInfoLength = _SCSI_SENSE_LEN
+        s.DataIn = data_in
+        s.DataTransferLength = block_count * SECTOR_SIZE
+        s.TimeOutValue = 30
+        s.DataBuffer = buf_ptr
+        s.SenseInfoOffset = _SPTD_WITH_SENSE.SenseBuf.offset
+        s.Cdb[0] = opcode
+        s.Cdb[2] = (lba >> 24) & 0xFF
+        s.Cdb[3] = (lba >> 16) & 0xFF
+        s.Cdb[4] = (lba >> 8) & 0xFF
+        s.Cdb[5] = lba & 0xFF
+        s.Cdb[7] = (block_count >> 8) & 0xFF
+        s.Cdb[8] = block_count & 0xFF
+
+        ret = wintypes.DWORD(0)
+        ok = self._k32.DeviceIoControl(
+            self._handle,
+            _IOCTL_SCSI_PASS_THROUGH_DIRECT,
+            ctypes.byref(ws),
+            ctypes.sizeof(ws),
+            ctypes.byref(ws),
+            ctypes.sizeof(ws),
+            ctypes.byref(ret),
+            None,
+        )
+        err = 0 if ok else ctypes.get_last_error()
+        return bool(ok), err, s.ScsiStatus, _fmt_scsi_sense(bytes(ws.SenseBuf))
+
+    def _scsi_sync_cache(self) -> None:
+        from ctypes import wintypes
+
+        ws = _SPTD_WITH_SENSE()
+        ctypes.memset(ctypes.byref(ws), 0, ctypes.sizeof(ws))
+        s = ws.sptd
+        s.Length = ctypes.sizeof(_SCSI_PASS_THROUGH_DIRECT)
+        s.CdbLength = 10
+        s.SenseInfoLength = _SCSI_SENSE_LEN
+        s.DataIn = _SCSI_IOCTL_DATA_UNSPECIFIED
+        s.DataTransferLength = 0
+        s.TimeOutValue = 15
+        s.SenseInfoOffset = _SPTD_WITH_SENSE.SenseBuf.offset
+        s.Cdb[0] = 0x35  # SYNCHRONIZE CACHE (10)
+        ret = wintypes.DWORD(0)
+        self._k32.DeviceIoControl(
+            self._handle,
+            _IOCTL_SCSI_PASS_THROUGH_DIRECT,
+            ctypes.byref(ws),
+            ctypes.sizeof(ws),
+            ctypes.byref(ws),
+            ctypes.sizeof(ws),
+            ctypes.byref(ret),
+            None,
+        )
+
+    def _read_aligned_blocks(self, start_lba: int, total_blocks: int) -> bytes:
+        out = bytearray()
+        done_blocks = 0
+        while done_blocks < total_blocks:
+            max_blocks = max(1, self._max_xfer // SECTOR_SIZE)
+            nblocks = min(max_blocks, total_blocks - done_blocks)
+            ok, err, st, sense = self._scsi_cmd_rw(
+                0x28, start_lba + done_blocks, nblocks, _SCSI_IOCTL_DATA_IN, self._aligned_buf
+            )
+            if not ok or st != 0:
+                if nblocks > 1 and (err in (_ERROR_INVALID_PARAMETER, _ERROR_INVALID_FUNCTION) or st != 0):
+                    old_x = self._max_xfer
+                    self._max_xfer = max(SECTOR_SIZE, self._max_xfer // 2)
+                    _log.debug("SCSI READ(10) err=%d scsi=%d sense=%s, stepping %d -> %d", err, st, sense, old_x, self._max_xfer)
+                    continue
+                raise RawIOError(err or st, f"SCSI READ(10) failed at LBA {start_lba + done_blocks}: err={err} scsi={st} sense={sense}")
+            out.extend(ctypes.string_at(self._aligned_buf, nblocks * SECTOR_SIZE))
+            done_blocks += nblocks
+        return bytes(out)
+
+    def _write_aligned_blocks(self, start_lba: int, data: bytes) -> int:
+        total_blocks = len(data) // SECTOR_SIZE
+        done_blocks = 0
+        while done_blocks < total_blocks:
+            max_blocks = max(1, self._max_xfer // SECTOR_SIZE)
+            nblocks = min(max_blocks, total_blocks - done_blocks)
+            byte_off = done_blocks * SECTOR_SIZE
+            byte_len = nblocks * SECTOR_SIZE
+            ctypes.memmove(self._aligned_buf, data[byte_off : byte_off + byte_len], byte_len)
+            ok, err, st, sense = self._scsi_cmd_rw(
+                0x2A, start_lba + done_blocks, nblocks, _SCSI_IOCTL_DATA_OUT, self._aligned_buf
+            )
+            if not ok or st != 0:
+                if nblocks > 1 and (err in (_ERROR_INVALID_PARAMETER, _ERROR_INVALID_FUNCTION) or st != 0):
+                    old_x = self._max_xfer
+                    self._max_xfer = max(SECTOR_SIZE, self._max_xfer // 2)
+                    _log.debug("SCSI WRITE(10) err=%d scsi=%d sense=%s, stepping %d -> %d", err, st, sense, old_x, self._max_xfer)
+                    continue
+                _log.warning("SCSI WRITE(10) failed at LBA %d blocks=%d err=%d scsi=%d sense=%s", start_lba + done_blocks, nblocks, err, st, sense)
+                raise RawIOError(err or st, f"SCSI WRITE(10) failed at LBA {start_lba + done_blocks}: err={err} scsi={st} sense={sense}")
+            done_blocks += nblocks
+        return total_blocks * SECTOR_SIZE
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            new_pos = offset
+        elif whence == 1:
+            new_pos = self._pos + offset
+        elif whence == 2:
+            if self.size <= 0:
+                raise OSError("Unknown raw disk size for SEEK_END.")
+            new_pos = self.size + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if new_pos < 0:
+            raise ValueError(f"Negative seek offset: {new_pos}")
+        self._pos = new_pos
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        if n < 0:
+            n = max(0, self.size - self._pos) if self.size else SECTOR_SIZE
+        aligned_start = (self._pos // SECTOR_SIZE) * SECTOR_SIZE
+        delta = self._pos - aligned_start
+        total_need = delta + n
+        total_blocks = (total_need + SECTOR_SIZE - 1) // SECTOR_SIZE
+        raw = self._read_aligned_blocks(aligned_start // SECTOR_SIZE, total_blocks)
+        out = raw[delta : delta + n]
+        self._pos += len(out)
+        return out
+
+    def write(self, data: bytes) -> int:
+        if not self.writable:
+            raise OSError("SCSI disk handle opened read-only.")
+        if not data:
+            return 0
+        n = len(data)
+        aligned_start = (self._pos // SECTOR_SIZE) * SECTOR_SIZE
+        delta = self._pos - aligned_start
+        if delta == 0 and (n % SECTOR_SIZE == 0):
+            written = self._write_aligned_blocks(aligned_start // SECTOR_SIZE, data)
+            self._pos += written
+            return written
+
+        total_span = delta + n
+        total_blocks = (total_span + SECTOR_SIZE - 1) // SECTOR_SIZE
+        buf = bytearray(self._read_aligned_blocks(aligned_start // SECTOR_SIZE, total_blocks))
+        buf[delta : delta + n] = data
+        self._write_aligned_blocks(aligned_start // SECTOR_SIZE, bytes(buf))
+        self._pos += n
+        return n
+
+    def flush(self) -> None:
+        if self.writable and self._handle:
+            self._scsi_sync_cache()
+
+    def _release_resources(self) -> None:
+        from ctypes import wintypes
+
+        if self._handle:
+            if self.writable:
+                self._scsi_sync_cache()
+                ret = wintypes.DWORD(0)
+                self._k32.DeviceIoControl(
+                    self._handle, _IOCTL_DISK_UPDATE_PROPERTIES, None, 0, None, 0, ctypes.byref(ret), None
+                )
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+        for vh in self._vol_handles:
+            ret = wintypes.DWORD(0)
+            self._k32.DeviceIoControl(vh, _FSCTL_UNLOCK_VOLUME, None, 0, None, 0, ctypes.byref(ret), None)
+            self._k32.CloseHandle(vh)
+        self._vol_handles.clear()
+        if self._aligned_buf:
+            self._k32.VirtualFree(self._aligned_buf, 0, _MEM_RELEASE)
+            self._aligned_buf = None
+
+    def close(self) -> None:
+        self._release_resources()
+
+    def __enter__(self) -> "ScsiPassThroughDiskHandle":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def open_target(target: TargetInfo, writable: bool = False):
+    """Open either a regular image file or a Windows PhysicalDrive safely."""
+    if target.is_device:
+        if os.name == "nt" and writable and not is_admin():
+            raise PermissionError(
+                "Writing to a physical SD card requires running RD36 Tools as Administrator."
+            )
+        return WindowsRawDiskHandle(target.path, writable=writable, size=target.size)
+    mode = "r+b" if writable else "rb"
+    return open(target.path, mode)
+
+
+def inspect_target(target: TargetInfo) -> Tuple[DiskLayout, Optional[Tuple[int, int, int]]]:
+    """Return (DiskLayout, (total, used, free) of GAMES or None)."""
+    with open_target(target, writable=False) as fh:
+        layout = parse_disk_layout(fh, total_size=target.size)
+        games_space = None
+        gp = layout.get_partition("GAMES")
+        if gp is not None:
+            vol = FAT32Volume(fh, gp.offset, gp.size, writable=False)
+            games_space = vol.space_info()
+        return layout, games_space
+
+
+def stream_copy(
+    src_fh: BinaryIO,
+    dst_fh: BinaryIO,
+    total_bytes: int,
+    src_offset: int = 0,
+    dst_offset: int = 0,
+    compute_sha256: bool = False,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    chunk_size: int = CHUNK_SIZE,
+) -> Optional[str]:
+    hasher = hashlib.sha256() if compute_sha256 else None
+    src_fh.seek(src_offset)
+    dst_fh.seek(dst_offset)
+    copied = 0
+    t0 = time.monotonic()
+    last_cb = 0.0
+    while copied < total_bytes:
+        take = min(chunk_size, total_bytes - copied)
+        data = src_fh.read(take)
+        if not data:
+            raise IOError(f"Unexpected EOF after {copied:,} of {total_bytes:,} bytes.")
+        dst_fh.write(data)
+        if hasher:
+            hasher.update(data)
+        copied += len(data)
+        now = time.monotonic()
+        if progress_cb and (now - last_cb >= 0.1 or copied == total_bytes):
+            speed = copied / max(now - t0, 1e-6)
+            progress_cb(copied, total_bytes, speed)
+            last_cb = now
+    dst_fh.flush()
+    return hasher.hexdigest() if hasher else None
+
+
+def backup_target(
+    target: TargetInfo,
+    dest_img_path: str,
+    compute_sha256: bool = True,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+) -> Tuple[int, Optional[str]]:
+    """Create a raw sector-by-sector .img backup (and optional .sha256 sidecar)."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest_img_path)), exist_ok=True)
+    with open_target(target, writable=False) as src, open(dest_img_path, "wb") as dst:
+        digest = stream_copy(
+            src,
+            dst,
+            target.size,
+            compute_sha256=compute_sha256,
+            progress_cb=progress_cb,
+            chunk_size=RAW_CHUNK_SIZE if target.is_device else CHUNK_SIZE,
+        )
+    if digest:
+        with open(dest_img_path + ".sha256", "w", encoding="ascii") as sf:
+            sf.write(f"{digest}  {os.path.basename(dest_img_path)}\n")
+    return target.size, digest
+
+
+def _probe_and_open_flash_handle(
+    device: TargetInfo,
+    first_chunk: bytes,
+    status_cb: Optional[Callable[[str], None]] = None,
+    prefer_scsi: bool = False,
+):
+    """Try multiple Win32 raw-disk open/write modes, preferring SCSI WRITE(10) on ampstor."""
+    disk_num = _get_windows_disk_numbers(device.path)
+    paths = [device.path]
+    dpath: Optional[str] = None
+    cached_vpaths: List[str] = []
+    if disk_num is not None:
+        dpath = _get_disk_path(disk_num)
+        if dpath and dpath not in paths:
+            paths.append(dpath)
+        cached_vpaths = _get_disk_volume_paths(disk_num)
+        if not cached_vpaths:
+            cached_vpaths = [rf"\\.\{lt}:" for lt in get_disk_volumes(disk_num)]
+
+    # Alcorlink ampstor PCIe SD readers intermittently fail WriteFile (err=1),
+    # whereas IOCTL_SCSI_PASS_THROUGH_DIRECT WRITE(10) is rock-solid.
+    is_ampstor = bool(dpath and "ampstor" in dpath.lower())
+    use_scsi_first = prefer_scsi or is_ampstor
+    _log.info("flash probe paths=%s is_ampstor=%s use_scsi_first=%s", paths, is_ampstor, use_scsi_first)
+
+    attempts: List[str] = []
+    probe_len = (len(first_chunk) // SECTOR_SIZE) * SECTOR_SIZE
+    probe_data = first_chunk[:probe_len]
+
+    def _try_scsi():
+        for p in paths:
+            sh: Optional[ScsiPassThroughDiskHandle] = None
+            try:
+                sh = ScsiPassThroughDiskHandle(
+                    p,
+                    writable=True,
+                    size=device.size,
+                    vol_paths_override=cached_vpaths,
+                )
+                sh.seek(0)
+                sh.write(probe_data)
+                msg = f"Using raw mode: SCSI WRITE(10) pass-through (chunk={format_bytes(sh._max_xfer)}) on {p}"
+                if status_cb:
+                    status_cb(msg)
+                _log.info("flash probe SUCCEEDED: path=%s mode=SCSI_SPTD_WRITE10 chunk=%d", p, sh._max_xfer)
+                return sh
+            except WriteProtectError as exc:
+                _log.error("SCSI flash probe write-protected: %s", exc)
+                if sh:
+                    sh.close()
+                raise
+            except Exception as exc:
+                if sh:
+                    sh.close()
+                _log.warning("SCSI flash probe FAILED: path=%s err=%s", p, exc)
+                attempts.append(f"{p} [SCSI WRITE(10)]: {exc}")
+        return None
+
+    if use_scsi_first:
+        res = _try_scsi()
+        if res is not None:
+            return res
+
+    # Fast WriteFile strategies (for standard USB readers, or fallback if SCSI unavailable)
+    if not prefer_scsi:
+        fast_strategies = [
+            ("write-through+unbuffered", _FILE_FLAG_WRITE_THROUGH | _FILE_FLAG_NO_BUFFERING, _FILE_SHARE_READ | _FILE_SHARE_WRITE, False),
+            ("buffered (Win32DiskImager mode)", 0, _FILE_SHARE_READ | _FILE_SHARE_WRITE, False),
+            ("buffered + OVERLAPPED offset", 0, _FILE_SHARE_READ | _FILE_SHARE_WRITE, True),
+        ]
+        for p in paths:
+            for label, flags, share, use_ov in fast_strategies:
+                h: Optional[WindowsRawDiskHandle] = None
+                try:
+                    h = WindowsRawDiskHandle(
+                        p,
+                        writable=True,
+                        size=device.size,
+                        flags=flags,
+                        share_mode=share,
+                        use_overlapped_offset=use_ov,
+                        vol_paths_override=cached_vpaths,
+                    )
+                    h.try_lock_self()
+                    h.seek(0)
+                    h.write(probe_data)
+                    if status_cb:
+                        status_cb(f"Using raw mode: {label} (chunk={format_bytes(h._max_xfer)}) on {p}")
+                    _log.info("flash probe SUCCEEDED: path=%s mode=%s chunk=%d", p, label, h._max_xfer)
+                    return h
+                except WriteProtectError as exc:
+                    _log.error("flash probe write-protected: %s", exc)
+                    if h:
+                        h.close()
+                    raise
+                except Exception as exc:
+                    if h:
+                        h.close()
+                    _log.warning("flash probe FAILED: path=%s mode=%s err=%s", p, label, exc)
+                    attempts.append(f"{p} [{label}]: {exc}")
+
+    if not use_scsi_first:
+        res = _try_scsi()
+        if res is not None:
+            return res
+
+    detail = "\n    ".join(attempts)
+    _log.error("all flash probe strategies failed on %s", device.path)
+    raise OSError(
+        "All Win32 raw-write strategies (including SCSI WRITE(10)) failed on this SD card reader:\n    "
+        + detail
+    )
+
+
+def flash_image_to_device(
+    src_img_path: str,
+    device: TargetInfo,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Write a raw .img file to a removable SD card device."""
+    if not device.is_device:
+        raise ValueError("Destination must be a physical removable device.")
+    img_size = os.path.getsize(src_img_path)
+    if img_size > device.size:
+        raise ValueError(
+            f"Image ({format_bytes(img_size)}) is larger than SD card ({format_bytes(device.size)})."
+        )
+    if os.name == "nt" and not is_admin():
+        raise PermissionError("Flashing an SD card requires Administrator privileges.")
+    with open(src_img_path, "rb") as src:
+        if os.name == "nt":
+            first_chunk = src.read(min(RAW_CHUNK_SIZE, img_size))
+            if not first_chunk:
+                raise IOError("Source image is empty.")
+            last_logged_pct = -10
+
+            def _wrapped_cb(done_b: int, total_b: int, speed: float) -> None:
+                nonlocal last_logged_pct
+                pct = int((done_b * 100) / max(total_b, 1))
+                if pct >= last_logged_pct + 10 or done_b == total_b:
+                    last_logged_pct = (pct // 10) * 10
+                    _log.info("flash progress: %d%% (%d/%d bytes) %.1f MB/s", pct, done_b, total_b, speed / (1024 * 1024))
+                if progress_cb:
+                    progress_cb(done_b, total_b, speed)
+
+            def _write_with_handle(dst, start_off: int) -> None:
+                if start_off > 0 and progress_cb:
+                    progress_cb(start_off, img_size, 0.0)
+                rem = img_size - start_off
+                if rem > 0:
+                    csz = max(SECTOR_SIZE, min(RAW_CHUNK_SIZE, dst._max_xfer))
+                    stream_copy(
+                        src,
+                        dst,
+                        rem,
+                        src_offset=start_off,
+                        dst_offset=start_off,
+                        progress_cb=lambda d, _t, sp: _wrapped_cb(start_off + d, img_size, sp),
+                        chunk_size=csz,
+                    )
+                else:
+                    dst.flush()
+
+            def _verify_samples(dst) -> None:
+                if status_cb:
+                    status_cb("Verifying written MBR, TFGPT001, and GAMES boot sector...")
+                # Verify sectors 0-1, 0x100000 (2048), and 0x8a100000 (GAMES VBR if within img)
+                check_offsets = [0, 0x100000, 0x8A100000]
+                for off in check_offsets:
+                    if off + 1024 > img_size:
+                        continue
+                    src.seek(off)
+                    expected = src.read(1024)
+                    dst.seek(off)
+                    got = dst.read(1024)
+                    if got != expected:
+                        _log.error("Post-flash readback mismatch at offset %#x!", off)
+                        raise IOError(
+                            f"Post-flash verification FAILED at offset {off:#x}: SD card data does not match source image!"
+                        )
+                _log.info("Post-flash readback verification PASSED across sample offsets.")
+
+            already = (len(first_chunk) // SECTOR_SIZE) * SECTOR_SIZE
+            dst = _probe_and_open_flash_handle(device, first_chunk, status_cb=status_cb)
+            used_scsi = isinstance(dst, ScsiPassThroughDiskHandle)
+            try:
+                try:
+                    _write_with_handle(dst, already)
+                except Exception as exc:
+                    if used_scsi:
+                        raise
+                    _log.warning("WriteFile failed mid-stream (%s); failing over to SCSI WRITE(10) from offset 0...", exc)
+                    if status_cb:
+                        status_cb(f"WriteFile failed mid-stream ({exc}); switching to SCSI WRITE(10)...")
+                    dst.close()
+                    dst = _probe_and_open_flash_handle(device, first_chunk, status_cb=status_cb, prefer_scsi=True)
+                    used_scsi = True
+                    _write_with_handle(dst, already)
+                _verify_samples(dst)
+            finally:
+                dst.close()
+        else:
+            with open_target(device, writable=True) as dst:
+                stream_copy(src, dst, img_size, progress_cb=progress_cb, chunk_size=RAW_CHUNK_SIZE)
+    return img_size
+
+
+def extract_games_slice(
+    target: TargetInfo,
+    out_path: str,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+) -> Tuple[int, int]:
+    """Extract raw GAMES FAT32 partition into a standalone .img for OSFMount."""
+    with open_target(target, writable=False) as src:
+        layout = parse_disk_layout(src, total_size=target.size)
+        gp = layout.get_partition("GAMES")
+        if gp is None:
+            raise ValueError("No GAMES partition found.")
+        with open(out_path, "wb") as dst:
+            stream_copy(src, dst, gp.size, src_offset=gp.offset, progress_cb=progress_cb)
+        return gp.offset, gp.size
+
+
+def inject_games_slice(
+    slice_path: str,
+    target: TargetInfo,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+) -> Tuple[int, int]:
+    """Write a modified standalone GAMES FAT32 .img back into the exact partition slot."""
+    slice_size = os.path.getsize(slice_path)
+    with open_target(target, writable=True) as dst:
+        layout = parse_disk_layout(dst, total_size=target.size)
+        gp = layout.get_partition("GAMES")
+        if gp is None:
+            raise ValueError("No GAMES partition found in target.")
+        if slice_size != gp.size:
+            raise ValueError(
+                f"GAMES slice size mismatch: got {slice_size:,} bytes, expected {gp.size:,} bytes."
+            )
+        # Sanity-check FAT32 header in slice before writing
+        with open(slice_path, "rb") as chk:
+            _ = FAT32Volume(chk, 0, slice_size, writable=False)
+        with open(slice_path, "rb") as src:
+            stream_copy(src, dst, gp.size, dst_offset=gp.offset, progress_cb=progress_cb)
+        return gp.offset, gp.size
+
+
+def toggle_target_gpt(target: TargetInfo, to_standard: bool) -> DiskLayout:
+    with open_target(target, writable=True) as fh:
+        return toggle_gpt_signature(fh, to_standard=to_standard, total_size=target.size)
+
+
+# ---------------------------------------------------------------------------
+# EmulationStation gamelist.xml & config helpers
+# ---------------------------------------------------------------------------
+
+
+def detect_image_subdir(vol: FAT32Volume, system_name: str) -> str:
+    """Detect the existing screenshot/boxart subdir for a system, else 'downloaded_images'."""
+    sys_ent = vol.resolve(f"roms/{system_name}")
+    if sys_ent is None or not sys_ent.is_dir:
+        return "downloaded_images"
+    existing = {e.name.lower(): e.name for e in vol.list_dir(sys_ent.first_cluster) if e.is_dir}
+    for cand in IMAGE_DIR_CANDIDATES:
+        if cand in existing:
+            return existing[cand]
+    return "downloaded_images"
+
+
+def load_gamelist(vol: FAT32Volume, system_name: str) -> Tuple[Optional[ET.ElementTree], Dict[str, ET.Element]]:
+    """Parse `roms/<sys>/gamelist.xml` if present. Returns (tree, {norm_rel_path: <game>})."""
+    path = f"roms/{system_name}/gamelist.xml"
+    ent = vol.resolve(path)
+    if ent is None or ent.is_dir:
+        root = ET.Element("gameList")
+        return ET.ElementTree(root), {}
+    raw = vol.read_file(path)
+    try:
+        root = ET.fromstring(raw.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        root = ET.Element("gameList")
+        return ET.ElementTree(root), {}
+    tree = ET.ElementTree(root)
+    mapping: Dict[str, ET.Element] = {}
+    for g in root.findall("game"):
+        p_el = g.find("path")
+        if p_el is not None and p_el.text:
+            mapping[_norm_xml_path(p_el.text)] = g
+    return tree, mapping
+
+
+def _norm_xml_path(p: str) -> str:
+    s = p.strip().replace("\\", "/")
+    if s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
+def save_gamelist(vol: FAT32Volume, system_name: str, tree: ET.ElementTree) -> None:
+    root = tree.getroot()
+    try:
+        ET.indent(tree, space="\t")
+    except AttributeError:
+        pass
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+    vol.write_file(f"roms/{system_name}/gamelist.xml", xml_bytes, overwrite=True)
+
+
+def pretty_title_from_filename(filename: str) -> str:
+    stem = os.path.splitext(filename)[0]
+    cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", stem).strip()
+    return cleaned or stem
+
+
+def upsert_gamelist_entry(
+    tree: ET.ElementTree,
+    mapping: Dict[str, ET.Element],
+    rel_rom_path: str,
+    title: Optional[str] = None,
+    rel_image_path: Optional[str] = None,
+) -> None:
+    rel_norm = _norm_xml_path(rel_rom_path)
+    disp_path = rel_rom_path if rel_rom_path.startswith("./") else f"./{rel_rom_path}"
+    game = mapping.get(rel_norm)
+    if game is None:
+        game = ET.SubElement(tree.getroot(), "game")
+        p_el = ET.SubElement(game, "path")
+        p_el.text = disp_path
+        n_el = ET.SubElement(game, "name")
+        n_el.text = title or pretty_title_from_filename(os.path.basename(rel_rom_path))
+        mapping[rel_norm] = game
+    elif title:
+        n_el = game.find("name")
+        if n_el is None:
+            n_el = ET.SubElement(game, "name")
+        n_el.text = title
+
+    if rel_image_path:
+        img_disp = rel_image_path if rel_image_path.startswith("./") else f"./{rel_image_path}"
+        i_el = game.find("image")
+        if i_el is None:
+            i_el = ET.SubElement(game, "image")
+        i_el.text = img_disp
+
+
+def remove_gamelist_entry(
+    tree: ET.ElementTree,
+    mapping: Dict[str, ET.Element],
+    rel_rom_path: str,
+) -> bool:
+    rel_norm = _norm_xml_path(rel_rom_path)
+    game = mapping.pop(rel_norm, None)
+    if game is not None:
+        tree.getroot().remove(game)
+        return True
+    return False
+
+
+def read_es_settings(fh, layout: DiskLayout) -> Dict[str, str]:
+    """Read key-value pairs from `rootfs/preinstall/es_settings.cfg`."""
+    rp = layout.get_partition("rootfs")
+    if rp is None:
+        return {}
+    rvol = FAT32Volume(fh, rp.offset, rp.size, writable=False)
+    ent = rvol.resolve("preinstall/es_settings.cfg")
+    if ent is None:
+        return {}
+    raw = rvol.read_file("preinstall/es_settings.cfg").decode("utf-8", errors="replace")
+    root = ET.fromstring(raw)
+    out: Dict[str, str] = {}
+    for child in root:
+        name = child.attrib.get("name")
+        val = child.attrib.get("value", "")
+        if name:
+            out[name] = val
+    return out
+
+
+def write_es_settings(fh, layout: DiskLayout, updates: Dict[str, str]) -> None:
+    rp = layout.get_partition("rootfs")
+    if rp is None:
+        raise ValueError("No rootfs partition found.")
+    rvol = FAT32Volume(fh, rp.offset, rp.size, writable=True)
+    path = "preinstall/es_settings.cfg"
+    ent = rvol.resolve(path)
+    if ent is not None:
+        raw = rvol.read_file(path).decode("utf-8", errors="replace")
+        root = ET.fromstring(raw)
+    else:
+        root = ET.Element("config")
+
+    existing = {c.attrib.get("name"): c for c in root if "name" in c.attrib}
+    for k, v in updates.items():
+        if k in existing:
+            existing[k].attrib["value"] = v
+        else:
+            ET.SubElement(root, "string", {"name": k, "value": v})
+    tree = ET.ElementTree(root)
+    try:
+        ET.indent(tree, space="  ")
+    except AttributeError:
+        pass
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+    rvol.write_file(path, xml_bytes, overwrite=True)
