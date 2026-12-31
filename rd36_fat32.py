@@ -992,8 +992,11 @@ class FAT32Volume:
             self.flush()
         except Exception:
             if first_cluster >= 2:
-                self._free_chain(first_cluster)
-                self.flush()
+                try:
+                    self._free_chain(first_cluster)
+                    self.flush()
+                except Exception as rb_exc:
+                    _log.warning("rollback after write failure failed: %s", rb_exc)
             raise
 
     def _remove_entry_slots(self, parent_cluster: int, entry: DirEntry) -> None:

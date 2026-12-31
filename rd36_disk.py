@@ -1014,13 +1014,38 @@ class ScsiPassThroughDiskHandle:
         self.close()
 
 
+_AMPSTOR_CACHE: Dict[str, bool] = {}
+
+
+def _is_ampstor_path(device_path: str) -> bool:
+    key = device_path.lower()
+    if key in _AMPSTOR_CACHE:
+        return _AMPSTOR_CACHE[key]
+    res = "ampstor" in key
+    if not res:
+        disk_num = _get_windows_disk_numbers(device_path)
+        if disk_num is not None:
+            dpath = _get_disk_path(disk_num)
+            res = bool(dpath and "ampstor" in dpath.lower())
+    _AMPSTOR_CACHE[key] = res
+    return res
+
+
 def open_target(target: TargetInfo, writable: bool = False):
-    """Open either a regular image file or a Windows PhysicalDrive safely."""
+    """Open either a regular image file or a Windows PhysicalDrive safely.
+
+    Automatically uses ScsiPassThroughDiskHandle (SCSI WRITE(10)) for writable
+    opens on Alcorlink ampstor PCIe SD readers so ALL menu edits work directly
+    on the live SD card.
+    """
     if target.is_device:
         if os.name == "nt" and writable and not is_admin():
             raise PermissionError(
                 "Writing to a physical SD card requires running RD36 Tools as Administrator."
             )
+        if os.name == "nt" and writable and _is_ampstor_path(target.path):
+            _log.debug("open_target using ScsiPassThroughDiskHandle for ampstor device %s", target.path)
+            return ScsiPassThroughDiskHandle(target.path, writable=True, size=target.size)
         return WindowsRawDiskHandle(target.path, writable=writable, size=target.size)
     mode = "r+b" if writable else "rb"
     return open(target.path, mode)
