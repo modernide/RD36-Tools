@@ -284,7 +284,11 @@ def list_removable_disks(include_all_non_os: bool = False) -> List[TargetInfo]:
                         bus_type=bus,
                     )
         else:
-            _log.warning("tier1 Get-Disk failed rc=%s stderr=%r", res.returncode, (res.stderr or "").strip()[:300])
+            err_txt = (res.stderr or "").strip()[:300]
+            _log.warning("tier1 Get-Disk failed rc=%s stderr=%r", res.returncode, err_txt)
+            if "invalid namespace" in err_txt.lower() or "invalid class" in err_txt.lower():
+                global _WMI_BROKEN
+                _WMI_BROKEN = True
     except Exception as exc:
         _log.warning("tier1 Get-Disk exception: %s", exc)
 
@@ -356,9 +360,62 @@ def _get_windows_disk_numbers(path: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_WMI_BROKEN = False
+
+
+def _get_disk_volume_paths_win32(disk_number: int) -> List[str]:
+    """Enumerate all volume GUID paths on `disk_number` via pure Win32 (no PowerShell/WMI)."""
+    import struct
+    from ctypes import wintypes
+
+    if os.name != "nt":
+        return []
+    k32 = _setup_win32_k32()
+    k32.FindFirstVolumeW.restype = wintypes.HANDLE
+    k32.FindFirstVolumeW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
+    k32.FindNextVolumeW.restype = wintypes.BOOL
+    k32.FindNextVolumeW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD]
+    k32.FindVolumeClose.restype = wintypes.BOOL
+    k32.FindVolumeClose.argtypes = [wintypes.HANDLE]
+
+    buf = ctypes.create_unicode_buffer(512)
+    vh = k32.FindFirstVolumeW(buf, len(buf))
+    if not vh or vh == _INVALID_HANDLE_VALUE:
+        return []
+    matches: List[str] = []
+    try:
+        while True:
+            vol_path = buf.value.rstrip("\\")
+            h = k32.CreateFileW(vol_path, 0, 3, None, 3, 0, None)
+            if h and h != _INVALID_HANDLE_VALUE:
+                try:
+                    out_buf = ctypes.create_string_buffer(256)
+                    ret = wintypes.DWORD(0)
+                    if k32.DeviceIoControl(
+                        h, _IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, 0,
+                        out_buf, len(out_buf), ctypes.byref(ret), None,
+                    ) and ret.value >= 12:
+                        count = struct.unpack_from("<I", out_buf.raw, 0)[0]
+                        for i in range(min(count, 8)):
+                            off = 8 + i * 24
+                            if off + 4 <= ret.value and struct.unpack_from("<I", out_buf.raw, off)[0] == disk_number:
+                                matches.append(vol_path)
+                                break
+                finally:
+                    k32.CloseHandle(h)
+            if not k32.FindNextVolumeW(vh, buf, len(buf)):
+                break
+    finally:
+        k32.FindVolumeClose(vh)
+    return matches
+
+
 def get_disk_volumes(disk_number: int) -> List[str]:
     """Return Windows drive letters currently mounted on a physical disk."""
+    global _WMI_BROKEN
     if os.name != "nt":
+        return []
+    if _WMI_BROKEN:
         return []
     ps_cmd = (
         f"Get-Partition -DiskNumber {disk_number} -ErrorAction SilentlyContinue "
@@ -371,6 +428,9 @@ def get_disk_volumes(disk_number: int) -> List[str]:
             text=True,
             timeout=10,
         )
+        if res.returncode != 0 and ("invalid namespace" in (res.stderr or "").lower() or "invalid class" in (res.stderr or "").lower()):
+            _WMI_BROKEN = True
+            return []
         return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
     except Exception:
         return []
@@ -466,7 +526,7 @@ class _OVERLAPPED(ctypes.Structure):
 
 def _get_disk_path(disk_number: int) -> Optional[str]:
     """Return Windows device interface path (e.g. \\\\?\\ampstor#...) for a disk."""
-    if os.name != "nt":
+    if os.name != "nt" or _WMI_BROKEN:
         return None
     ps_cmd = f"(Get-Disk -Number {disk_number} -ErrorAction SilentlyContinue).Path"
     try:
@@ -486,6 +546,10 @@ def _get_disk_volume_paths(disk_number: int) -> List[str]:
     """Return all volume device paths (drive letters AND unlettered Volume GUIDs) on a disk."""
     if os.name != "nt":
         return []
+    # Pure Win32 first — works even when WMI/CIM is broken (and takes <2 ms)
+    w32_vols = _get_disk_volume_paths_win32(disk_number)
+    if _WMI_BROKEN:
+        return w32_vols
     ps_cmd = (
         f"$p = Get-Partition -DiskNumber {disk_number} -ErrorAction SilentlyContinue; "
         "if ($p) { "
@@ -495,6 +559,7 @@ def _get_disk_volume_paths(disk_number: int) -> List[str]:
         "  } | Select-Object -Unique "
         "}"
     )
+    out = list(w32_vols)
     try:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -502,14 +567,13 @@ def _get_disk_volume_paths(disk_number: int) -> List[str]:
             text=True,
             timeout=10,
         )
-        out = []
         for ln in res.stdout.splitlines():
             s = ln.strip()
-            if s.startswith("\\\\.\\") or s.startswith("\\\\?\\Volume{"):
+            if (s.startswith("\\\\.\\") or s.startswith("\\\\?\\Volume{")) and s not in out:
                 out.append(s)
-        return out
     except Exception:
-        return []
+        pass
+    return out
 
 
 def _query_adapter_max_transfer(k32, handle) -> Optional[int]:
@@ -1238,39 +1302,108 @@ class ScsiPassThroughDiskHandle:
         self.close()
 
 
-_AMPSTOR_CACHE: Dict[str, bool] = {}
+_SCSI_READER_KEYWORDS = (
+    "ampstor", "realtek", "pcie", "alcor", "card reader", "bayhub", "o2micro", "genesys",
+)
+_SCSI_PREF_CACHE: Dict[str, bool] = {}
 
 
-def _is_ampstor_path(device_path: str) -> bool:
+def _prefers_scsi_passthrough(device_path: str, label: str = "") -> bool:
+    """Return True for SD/PCIe card readers known to reject raw WriteFile (err=1)."""
+    lbl_low = label.lower()
+    if any(k in lbl_low for k in _SCSI_READER_KEYWORDS):
+        return True
     key = device_path.lower()
-    if key in _AMPSTOR_CACHE:
-        return _AMPSTOR_CACHE[key]
-    res = "ampstor" in key
+    if key in _SCSI_PREF_CACHE:
+        return _SCSI_PREF_CACHE[key]
+    res = any(k in key for k in _SCSI_READER_KEYWORDS)
     if not res:
         disk_num = _get_windows_disk_numbers(device_path)
         if disk_num is not None:
             dpath = _get_disk_path(disk_num)
-            res = bool(dpath and "ampstor" in dpath.lower())
-    _AMPSTOR_CACHE[key] = res
+            res = bool(dpath and any(k in dpath.lower() for k in _SCSI_READER_KEYWORDS))
+    _SCSI_PREF_CACHE[key] = res
     return res
+
+
+class _AutoFailoverDiskHandle:
+    """Starts with WindowsRawDiskHandle and transparently switches to
+    ScsiPassThroughDiskHandle if WriteFile fails with WinError 1 or 87."""
+
+    def __init__(self, path: str, size: int):
+        self.path = path
+        self.size = size
+        self._pos = 0
+        self._inner = WindowsRawDiskHandle(path, writable=True, size=size)
+        self._using_scsi = False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._pos = self._inner.seek(offset, whence)
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        data = self._inner.read(n)
+        self._pos = self._inner.tell()
+        return data
+
+    def write(self, data: bytes) -> int:
+        try:
+            n = self._inner.write(data)
+            self._pos = self._inner.tell()
+            return n
+        except RawIOError as exc:
+            if self._using_scsi or exc.winerror not in (_ERROR_INVALID_FUNCTION, _ERROR_INVALID_PARAMETER):
+                raise
+            _log.warning(
+                "WriteFile failed (%s) on %s; auto-switching to SCSI WRITE(10) pass-through!",
+                exc, self.path,
+            )
+            saved_pos = self._pos
+            self._inner.close()
+            self._inner = ScsiPassThroughDiskHandle(self.path, writable=True, size=self.size)
+            self._using_scsi = True
+            self._inner.seek(saved_pos)
+            n = self._inner.write(data)
+            self._pos = self._inner.tell()
+            return n
+
+    def flush(self) -> None:
+        self._inner.flush()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __enter__(self) -> "_AutoFailoverDiskHandle":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
 
 
 def open_target(target: TargetInfo, writable: bool = False):
     """Open either a regular image file or a Windows PhysicalDrive safely.
 
-    Automatically uses ScsiPassThroughDiskHandle (SCSI WRITE(10)) for writable
-    opens on Alcorlink ampstor PCIe SD readers so ALL menu edits work directly
-    on the live SD card.
+    Automatically uses ScsiPassThroughDiskHandle (SCSI WRITE(10)) for Alcorlink
+    ampstor, Realtek PCIe, and similar card readers—and auto-fails over to SCSI
+    pass-through if any other reader rejects WriteFile with WinError 1 or 87.
     """
     if target.is_device:
         if os.name == "nt" and writable and not is_admin():
             raise PermissionError(
                 "Writing to a physical SD card requires running RD36 Tools as Administrator."
             )
-        if os.name == "nt" and writable and _is_ampstor_path(target.path):
-            _log.debug("open_target using ScsiPassThroughDiskHandle for ampstor device %s", target.path)
-            return ScsiPassThroughDiskHandle(target.path, writable=True, size=target.size)
-        return WindowsRawDiskHandle(target.path, writable=writable, size=target.size)
+        if os.name == "nt" and writable:
+            if _prefers_scsi_passthrough(target.path, target.label):
+                _log.debug(
+                    "open_target using ScsiPassThroughDiskHandle for %s (%s)",
+                    target.path, target.label,
+                )
+                return ScsiPassThroughDiskHandle(target.path, writable=True, size=target.size)
+            return _AutoFailoverDiskHandle(target.path, size=target.size)
+        return WindowsRawDiskHandle(target.path, writable=False, size=target.size)
     mode = "r+b" if writable else "rb"
     return open(target.path, mode)
 
@@ -1363,11 +1496,11 @@ def _probe_and_open_flash_handle(
         if not cached_vpaths:
             cached_vpaths = [rf"\\.\{lt}:" for lt in get_disk_volumes(disk_num)]
 
-    # Alcorlink ampstor PCIe SD readers intermittently fail WriteFile (err=1),
+    # Alcorlink ampstor, Realtek PCIe, and similar SD readers intermittently fail WriteFile (err=1),
     # whereas IOCTL_SCSI_PASS_THROUGH_DIRECT WRITE(10) is rock-solid.
-    is_ampstor = bool(dpath and "ampstor" in dpath.lower())
-    use_scsi_first = prefer_scsi or is_ampstor
-    _log.info("flash probe paths=%s is_ampstor=%s use_scsi_first=%s", paths, is_ampstor, use_scsi_first)
+    prefers_scsi = _prefers_scsi_passthrough(device.path, device.label) or bool(dpath and "ampstor" in dpath.lower())
+    use_scsi_first = prefer_scsi or prefers_scsi
+    _log.info("flash probe paths=%s prefers_scsi=%s use_scsi_first=%s", paths, prefers_scsi, use_scsi_first)
 
     attempts: List[str] = []
     probe_len = (len(first_chunk) // SECTOR_SIZE) * SECTOR_SIZE
