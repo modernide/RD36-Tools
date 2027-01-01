@@ -85,46 +85,270 @@ def list_image_files(folder: str) -> List[TargetInfo]:
     return out
 
 
-def list_removable_disks() -> List[TargetInfo]:
-    """Enumerate ONLY USB / SD removable disks on Windows (never OS/SATA/NVMe)."""
+_BUS_TYPE_NAMES = {
+    0: "Unknown", 1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "1394", 5: "SSA",
+    6: "Fibre", 7: "USB", 8: "RAID", 9: "iSCSI", 10: "SAS", 11: "SATA",
+    12: "SD", 13: "MMC", 14: "Virtual", 15: "FileBacked", 16: "Spaces", 17: "NVMe",
+}
+
+_REMOVABLE_BUS_NAMES = {"usb", "sd", "mmc", "unknown", "7", "12", "13", "0"}
+_CARD_KEYWORDS = ("sdhc", "sdxc", "sd reader", "card reader", "sdcard", "sd card", "mmc", "transflash", "usb flash", "microsd", "pcie sd")
+_IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
+_IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+
+
+def _looks_like_card_reader(text: str) -> bool:
+    low = text.lower()
+    if any(k in low for k in _CARD_KEYWORDS):
+        return True
+    # Match standalone token "sd" (e.g. "Generic SD/MMC")
+    return bool(re.search(r"\b(sd|mmc|tf|usb)\b", low))
+
+
+def _get_os_disk_numbers_win32() -> set[int]:
+    """Return disk number(s) hosting %SystemDrive% (e.g. C:) via Win32 IOCTL (no PowerShell)."""
+    import struct
+    from ctypes import wintypes
+
+    protected: set[int] = set()
+    if os.name != "nt":
+        return protected
+    sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\")
+    k32 = _setup_win32_k32()
+    h = k32.CreateFileW(rf"\\.\{sys_drive}", 0, 3, None, 3, 0, None)
+    if not h or h == _INVALID_HANDLE_VALUE:
+        return protected
+    try:
+        out_buf = ctypes.create_string_buffer(256)
+        ret = wintypes.DWORD(0)
+        ok = k32.DeviceIoControl(
+            h, _IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, 0,
+            out_buf, len(out_buf), ctypes.byref(ret), None,
+        )
+        if ok and ret.value >= 12:
+            count = struct.unpack_from("<I", out_buf.raw, 0)[0]
+            for i in range(min(count, 8)):
+                off = 8 + i * 24
+                if off + 4 <= ret.value:
+                    protected.add(struct.unpack_from("<I", out_buf.raw, off)[0])
+    finally:
+        k32.CloseHandle(h)
+    return protected
+
+
+def _probe_disks_win32(protected: set[int], include_all_non_os: bool) -> List[TargetInfo]:
+    """Tier-3 pure-Win32 probe of \\\\.\\PhysicalDrive0..15 (works even if PowerShell/WMI is broken)."""
+    import struct
+    from ctypes import wintypes
+
+    out: List[TargetInfo] = []
+    if os.name != "nt":
+        return out
+    k32 = _setup_win32_k32()
+    q = struct.pack("<III", 0, 0, 0)  # StorageDeviceProperty, PropertyStandardQuery
+
+    for num in range(16):
+        if num in protected:
+            _log.debug("tier3 skip disk %d (OS/system disk)", num)
+            continue
+        path = rf"\\.\PhysicalDrive{num}"
+        # Try GENERIC_READ first (needed for exact length); fall back to 0 (works unprivileged for query)
+        h = k32.CreateFileW(path, _GENERIC_READ, 3, None, 3, 0, None)
+        readable = bool(h and h != _INVALID_HANDLE_VALUE)
+        if not readable:
+            h = k32.CreateFileW(path, 0, 3, None, 3, 0, None)
+        if not h or h == _INVALID_HANDLE_VALUE:
+            continue
+        try:
+            ob = ctypes.create_string_buffer(512)
+            ret = wintypes.DWORD(0)
+            ok = k32.DeviceIoControl(
+                h, _IOCTL_STORAGE_QUERY_PROPERTY, q, len(q),
+                ob, len(ob), ctypes.byref(ret), None,
+            )
+            if not ok or ret.value < 32:
+                continue
+            raw = ob.raw[: ret.value]
+            removable = bool(raw[10])
+            vendor_off, prod_off = struct.unpack_from("<II", raw, 12)
+            bus_num = raw[28]
+            bus_name = _BUS_TYPE_NAMES.get(bus_num, f"Bus{bus_num}")
+
+            def _cstr(off: int) -> str:
+                if 0 < off < len(raw):
+                    end = raw.find(b"\x00", off)
+                    chunk = raw[off:] if end == -1 else raw[off:end]
+                    return chunk.decode("ascii", errors="ignore").strip()
+                return ""
+
+            vendor = _cstr(vendor_off)
+            prod = _cstr(prod_off)
+            name = " ".join(x for x in (vendor, prod) if x) or f"Disk {num}"
+
+            sz = 0
+            if readable:
+                lb = ctypes.create_string_buffer(8)
+                if k32.DeviceIoControl(
+                    h, _IOCTL_DISK_GET_LENGTH_INFO, None, 0, lb, 8, ctypes.byref(ret), None
+                ) and ret.value >= 8:
+                    sz = struct.unpack("<Q", lb.raw)[0]
+
+            is_cand = (
+                include_all_non_os
+                or removable
+                or bus_num in (7, 12, 13, 0)
+                or _looks_like_card_reader(name)
+            )
+            _log.debug(
+                "tier3 disk %d: name=%r bus=%s(%d) removable=%s size=%d keep=%s",
+                num, name, bus_name, bus_num, removable, sz, is_cand,
+            )
+            if not is_cand:
+                continue
+            if sz == 0 and readable:
+                # Empty card-reader slot with no media inserted
+                continue
+            label = f"Disk {num}: {name} ({bus_name})" + (" [Admin needed for size]" if sz == 0 else "")
+            out.append(TargetInfo(path=path, is_device=True, label=label, size=sz, bus_type=bus_name))
+        finally:
+            k32.CloseHandle(h)
+    return out
+
+
+def list_removable_disks(include_all_non_os: bool = False) -> List[TargetInfo]:
+    """Enumerate removable USB/SD/MMC disks on Windows using a 3-tier detector.
+
+    Tier 1: PowerShell Get-Disk (Storage module)
+    Tier 2: PowerShell Get-CimInstance Win32_DiskDrive (catches MMC/SCSI/Unknown readers)
+    Tier 3: Direct Win32 PhysicalDrive0..15 IOCTL probe (works without PowerShell/WMI)
+
+    Boot/system/OS disks (including %SystemDrive%) are ALWAYS excluded.
+    """
     if os.name != "nt":
         return []
-    ps_cmd = (
-        "Get-Disk | Where-Object { ($_.BusType -eq 'USB' -or $_.BusType -eq 'SD') "
-        "-and -not $_.IsBoot -and -not $_.IsSystem } "
-        "| Select-Object Number, FriendlyName, Size, BusType "
-        "| ConvertTo-Json -Compress"
+
+    protected: set[int] = _get_os_disk_numbers_win32()
+    found_by_num: Dict[int, TargetInfo] = {}
+
+    # Tier 1: Get-Disk (query ALL disks so we can log them & track IsBoot/IsSystem)
+    ps_tier1 = (
+        "Get-Disk -ErrorAction Stop | "
+        "Select-Object Number, FriendlyName, Size, @{N='BusType';E={[string]$_.BusType}}, "
+        "IsBoot, IsSystem, @{N='Status';E={[string]$_.OperationalStatus}} | "
+        "ConvertTo-Json -Compress"
     )
+    tier1_ok = False
     try:
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            ["powershell", "-NoProfile", "-Command", ps_tier1],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
         )
-        if res.returncode != 0 or not res.stdout.strip():
-            return []
-        data = json.loads(res.stdout)
-        if isinstance(data, dict):
-            data = [data]
-        disks: List[TargetInfo] = []
-        for item in data:
-            num = int(item["Number"])
-            sz = int(item.get("Size") or 0)
-            name = str(item.get("FriendlyName") or f"Disk {num}")
-            bus = str(item.get("BusType") or "USB")
-            disks.append(
-                TargetInfo(
-                    path=rf"\\.\PhysicalDrive{num}",
-                    is_device=True,
-                    label=f"Disk {num}: {name} ({bus})",
-                    size=sz,
-                    bus_type=bus,
+        if res.returncode == 0 and res.stdout.strip():
+            raw_json = json.loads(res.stdout)
+            if isinstance(raw_json, dict):
+                raw_json = [raw_json]
+            tier1_ok = True
+            for item in raw_json:
+                num = int(item["Number"])
+                is_boot = bool(item.get("IsBoot"))
+                is_sys = bool(item.get("IsSystem"))
+                if is_boot or is_sys:
+                    protected.add(num)
+                    _log.debug("tier1 skip disk %d (IsBoot=%s IsSystem=%s)", num, is_boot, is_sys)
+                    continue
+                if num in protected:
+                    _log.debug("tier1 skip disk %d (hosts SystemDrive)", num)
+                    continue
+                sz = int(item.get("Size") or 0)
+                name = str(item.get("FriendlyName") or f"Disk {num}").strip()
+                bus = str(item.get("BusType") or "Unknown").strip()
+                status = str(item.get("Status") or "").strip()
+                is_cand = (
+                    include_all_non_os
+                    or bus.lower() in _REMOVABLE_BUS_NAMES
+                    or _looks_like_card_reader(name)
                 )
+                _log.debug(
+                    "tier1 disk %d: name=%r bus=%r size=%d status=%r keep=%s",
+                    num, name, bus, sz, status, is_cand,
+                )
+                if is_cand and sz > 0:
+                    extra = f", {status}" if status and status.lower() != "online" else ""
+                    found_by_num[num] = TargetInfo(
+                        path=rf"\\.\PhysicalDrive{num}",
+                        is_device=True,
+                        label=f"Disk {num}: {name} ({bus}{extra})",
+                        size=sz,
+                        bus_type=bus,
+                    )
+        else:
+            _log.warning("tier1 Get-Disk failed rc=%s stderr=%r", res.returncode, (res.stderr or "").strip()[:300])
+    except Exception as exc:
+        _log.warning("tier1 Get-Disk exception: %s", exc)
+
+    # Tier 2: Win32_DiskDrive (catches readers Get-Disk misses or labels MMC/SCSI/Fixed)
+    if not tier1_ok or not found_by_num or include_all_non_os:
+        ps_tier2 = (
+            "Get-CimInstance Win32_DiskDrive -ErrorAction Stop | "
+            "Select-Object Index, Model, Caption, InterfaceType, MediaType, Size | "
+            "ConvertTo-Json -Compress"
+        )
+        try:
+            res2 = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_tier2],
+                capture_output=True,
+                text=True,
+                timeout=25,
             )
-        return disks
-    except Exception:
-        return []
+            if res2.returncode == 0 and res2.stdout.strip():
+                raw2 = json.loads(res2.stdout)
+                if isinstance(raw2, dict):
+                    raw2 = [raw2]
+                for item in raw2:
+                    num = int(item["Index"])
+                    if num in protected or num in found_by_num:
+                        continue
+                    sz = int(item.get("Size") or 0)
+                    name = str(item.get("Model") or item.get("Caption") or f"Disk {num}").strip()
+                    iface = str(item.get("InterfaceType") or "Unknown").strip()
+                    media = str(item.get("MediaType") or "").strip()
+                    is_rem = "removable" in media.lower()
+                    is_cand = (
+                        include_all_non_os
+                        or is_rem
+                        or iface.lower() in _REMOVABLE_BUS_NAMES
+                        or _looks_like_card_reader(name)
+                    )
+                    _log.debug(
+                        "tier2 disk %d: name=%r iface=%r media=%r size=%d keep=%s",
+                        num, name, iface, media, sz, is_cand,
+                    )
+                    if is_cand and sz > 0:
+                        bus_tag = iface if iface and iface.lower() != "unknown" else ("Removable" if is_rem else "Disk")
+                        found_by_num[num] = TargetInfo(
+                            path=rf"\\.\PhysicalDrive{num}",
+                            is_device=True,
+                            label=f"Disk {num}: {name} ({bus_tag})",
+                            size=sz,
+                            bus_type=bus_tag,
+                        )
+            else:
+                _log.warning("tier2 Win32_DiskDrive failed rc=%s stderr=%r", res2.returncode, (res2.stderr or "").strip()[:300])
+        except Exception as exc:
+            _log.warning("tier2 Win32_DiskDrive exception: %s", exc)
+
+    # Tier 3: Pure Win32 IOCTL probe (if PowerShell/WMI returned nothing or failed)
+    if not found_by_num or not tier1_ok:
+        for t in _probe_disks_win32(protected, include_all_non_os=include_all_non_os):
+            num = _get_windows_disk_numbers(t.path)
+            if num is not None and num not in found_by_num:
+                found_by_num[num] = t
+
+    result = [found_by_num[k] for k in sorted(found_by_num)]
+    _log.info("list_removable_disks(all=%s) protected=%s -> %d disk(s)", include_all_non_os, sorted(protected), len(result))
+    return result
 
 
 def _get_windows_disk_numbers(path: str) -> Optional[int]:

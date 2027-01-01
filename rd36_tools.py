@@ -57,7 +57,7 @@ from rd36_scraper import (
     download_thumbnail,
 )
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _log = get_logger("cli")
 
@@ -323,60 +323,83 @@ def get_target_status(target: TargetInfo) -> str:
         return red(f"Unreadable: {exc}")
 
 
+def _print_no_disks_help() -> None:
+    print(yellow("\n  (No removable USB/SD/MMC disks detected.)"))
+    if not is_admin() and os.name == "nt":
+        print(yellow("  Tip: Try closing and right-clicking rd36_tools.bat -> 'Run as administrator'."))
+    print(dim("  Tip: Press 's' to show ALL non-OS disks (for card readers that report as fixed/SCSI),"))
+    print(dim("       or 'r' to rescan after replugging the reader."))
+    print(dim("       If Windows Disk Management itself doesn't show the SD card size, check Device Manager / driver."))
+    lp = current_log_path()
+    if lp:
+        print(dim(f"       Disk detection details logged to: logs\\{os.path.basename(lp)}"))
+
+
 def action_select_target(current: Optional[TargetInfo]) -> Optional[TargetInfo]:
-    clear_screen()
-    print_banner(current)
-    print(f"\n  {bold('SELECT TARGET IMAGE OR SD CARD')}\n")
+    show_all = False
+    while True:
+        clear_screen()
+        print_banner(current)
+        print(f"\n  {bold('SELECT TARGET IMAGE OR SD CARD')}\n")
 
-    imgs = list_image_files(APP_DIR)
-    disks = list_removable_disks()
-    options: List[TargetInfo] = []
+        imgs = list_image_files(APP_DIR)
+        disks = list_removable_disks(include_all_non_os=show_all)
+        options: List[TargetInfo] = []
 
-    if imgs:
-        print(f"  {cyan('Image files in workspace:')}")
-        for im in imgs:
-            options.append(im)
-            print(f"    {len(options):2d}. [IMG] {im.label}  ({format_bytes(im.size)})")
-    else:
-        print(dim("  (No .img/.dd/.bin files found in workspace folder.)"))
+        if imgs:
+            print(f"  {cyan('Image files in workspace:')}")
+            for im in imgs:
+                options.append(im)
+                print(f"    {len(options):2d}. [IMG] {im.label}  ({format_bytes(im.size)})")
+        else:
+            print(dim("  (No .img/.dd/.bin files found in workspace folder.)"))
 
-    if disks:
-        print(f"\n  {yellow('Removable USB / SD disks:')}")
-        for dk in disks:
-            options.append(dk)
-            print(f"    {len(options):2d}. [DEV] {dk.label}  ({format_bytes(dk.size)})")
-    else:
-        print(dim("\n  (No removable USB/SD disks detected.)"))
+        if disks:
+            heading = "ALL non-OS disks (OS/boot excluded!):" if show_all else "Removable USB / SD / MMC disks:"
+            print(f"\n  {yellow(heading)}")
+            for dk in disks:
+                options.append(dk)
+                print(f"    {len(options):2d}. [DEV] {dk.label}  ({format_bytes(dk.size)})")
+        else:
+            _print_no_disks_help()
 
-    print(f"\n    {len(options) + 1:2d}. Enter custom .img file path...")
-    print("     0. Cancel")
+        print(f"\n    {len(options) + 1:2d}. Enter custom .img file path...")
+        print("     r. Rescan disks")
+        if not show_all:
+            print("     s. Show ALL non-OS disks (if reader reports as fixed/SCSI/RAID)")
+        print("     0. Cancel")
 
-    choice = prompt("Choose target")
-    if not choice or choice == "0":
+        choice = prompt("Choose target").lower()
+        if not choice or choice == "0":
+            return current
+        if choice == "r":
+            continue
+        if choice == "s":
+            show_all = True
+            continue
+        if choice.isdigit():
+            idx = int(choice)
+            if 1 <= idx <= len(options):
+                picked = options[idx - 1]
+                print(f"\n  Selected: {bold(picked.label)}")
+                if picked.is_device:
+                    print(f"  {yellow('Warning: Editing a live SD card writes directly to disk sectors.')}")
+                    print(f"  {dim('Consider creating a backup .img first (Menu -> Backup / Restore).')}")
+                pause()
+                return picked
+            if idx == len(options) + 1:
+                custom = prompt("Full path to .img file").strip('"')
+                if custom and os.path.isfile(custom):
+                    return TargetInfo(
+                        path=os.path.abspath(custom),
+                        is_device=False,
+                        label=os.path.basename(custom),
+                        size=os.path.getsize(custom),
+                        bus_type="Image",
+                    )
+                print(red("  File not found."))
+                pause()
         return current
-    if choice.isdigit():
-        idx = int(choice)
-        if 1 <= idx <= len(options):
-            picked = options[idx - 1]
-            print(f"\n  Selected: {bold(picked.label)}")
-            if picked.is_device:
-                print(f"  {yellow('Warning: Editing a live SD card writes directly to disk sectors.')}")
-                print(f"  {dim('Consider creating a backup .img first (Menu -> Backup / Restore).')}")
-            pause()
-            return picked
-        if idx == len(options) + 1:
-            custom = prompt("Full path to .img file").strip('"')
-            if custom and os.path.isfile(custom):
-                return TargetInfo(
-                    path=os.path.abspath(custom),
-                    is_device=False,
-                    label=os.path.basename(custom),
-                    size=os.path.getsize(custom),
-                    bus_type="Image",
-                )
-            print(red("  File not found."))
-            pause()
-    return current
 
 
 def _list_systems(vol: FAT32Volume) -> List[Tuple[str, DirEntry]]:
@@ -1236,19 +1259,11 @@ def action_backup_tools(target: Optional[TargetInfo]) -> Optional[TargetInfo]:
 
         if ch == "1":
             src = target
-            disks = list_removable_disks()
-            if src is None or (disks and confirm("Backup from a physical SD card instead of active target?", default=False)):
-                if not disks:
-                    print(yellow("  No removable USB/SD disks detected."))
-                    pause()
+            if src is None or confirm("Backup from a physical SD card instead of active target?", default=False):
+                picked_src = _pick_disk_interactive("source SD card to back up")
+                if picked_src is None:
                     continue
-                for i, dk in enumerate(disks, start=1):
-                    print(f"    {i}. {dk.label} ({format_bytes(dk.size)})")
-                idx = prompt("Select disk number")
-                if idx.isdigit() and 1 <= int(idx) <= len(disks):
-                    src = disks[int(idx) - 1]
-                else:
-                    continue
+                src = picked_src
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             default_out = os.path.join(APP_DIR, f"rd36_backup_{stamp}.img")
             out_path = prompt("Save backup .img to", default=default_out).strip('"')
@@ -1345,6 +1360,44 @@ def action_backup_tools(target: Optional[TargetInfo]) -> Optional[TargetInfo]:
                 pause()
 
 
+def _pick_disk_interactive(purpose: str) -> Optional[TargetInfo]:
+    show_all = False
+    while True:
+        disks = list_removable_disks(include_all_non_os=show_all)
+        if not disks:
+            _print_no_disks_help()
+            opts = "r=rescan, s=show all non-OS disks, 0=cancel" if not show_all else "r=rescan, 0=cancel"
+            ans = prompt(f"Choice [{opts}]").lower()
+            if ans == "r":
+                continue
+            if ans == "s" and not show_all:
+                show_all = True
+                continue
+            return None
+        heading = "ALL non-OS disks (OS/boot excluded!):" if show_all else "Removable USB / SD / MMC disks:"
+        print(f"\n  {bold(heading)}  ({purpose})")
+        for i, dk in enumerate(disks, start=1):
+            num_m = re.search(r"PhysicalDrive(\d+)", dk.path)
+            vols = get_disk_volumes(int(num_m.group(1))) if num_m else []
+            vstr = f"  [Mounted: {', '.join(v + ':' for v in vols)}]" if vols else ""
+            print(f"    {i}. {dk.label}  ({format_bytes(dk.size)}){vstr}")
+        if not show_all:
+            print("    s. Show ALL non-OS disks (if reader reports as fixed/SCSI/RAID)")
+        print("    r. Rescan disks")
+        print("    0. Cancel")
+        pick = prompt("Choose disk number").lower()
+        if not pick or pick == "0":
+            return None
+        if pick == "r":
+            continue
+        if pick == "s":
+            show_all = True
+            continue
+        if pick.isdigit() and 1 <= int(pick) <= len(disks):
+            return disks[int(pick) - 1]
+        return None
+
+
 def _action_flash_sd(target: Optional[TargetInfo]) -> None:
     if not is_admin() and os.name == "nt":
         print(red("\n  Flashing a physical SD card requires running as Administrator."))
@@ -1400,22 +1453,9 @@ def _action_flash_sd(target: Optional[TargetInfo]) -> None:
         pause()
         return
 
-    disks = list_removable_disks()
-    if not disks:
-        print(yellow("  No removable USB/SD disks detected."))
-        pause()
+    dest = _pick_disk_interactive("destination to OVERWRITE")
+    if dest is None:
         return
-    print(f"\n  {bold('Removable USB/SD disks:')}")
-    for i, dk in enumerate(disks, start=1):
-        num_m = re.search(r"PhysicalDrive(\d+)", dk.path)
-        vols = get_disk_volumes(int(num_m.group(1))) if num_m else []
-        vstr = f"  [Mounted: {', '.join(v + ':' for v in vols)}]" if vols else ""
-        print(f"    {i}. {dk.label}  ({format_bytes(dk.size)}){vstr}")
-
-    pick = prompt("Choose destination disk number")
-    if not pick.isdigit() or not (1 <= int(pick) <= len(disks)):
-        return
-    dest = disks[int(pick) - 1]
     print(f"\n  {red('DANGER: ALL DATA ON')} {bold(dest.label)} ({format_bytes(dest.size)}) {red('WILL BE OVERWRITTEN!')}")
     print(f"  Source image: {cyan(src_img)} ({format_bytes(os.path.getsize(src_img))})")
     num_m = re.search(r"PhysicalDrive(\d+)", dest.path)
@@ -1838,20 +1878,36 @@ def main() -> None:
     parser.add_argument("--target", help="Path to raw .img file or \\\\.\\PhysicalDriveN")
     parser.add_argument("--info", action="store_true", help="Print target info and exit")
     parser.add_argument("--verify", action="store_true", help="Verify GPT and FAT32 integrity and exit")
+    parser.add_argument("--list-disks", action="store_true", help="List detected removable and non-OS disks (diagnostic)")
     parser.add_argument("--debug", action="store_true", help="Echo debug logs to console as well as log file")
     args = parser.parse_args()
 
     echo_dbg = args.debug or bool(os.environ.get("RD36_DEBUG"))
     log_path = init_logging(VERSION, admin=is_admin(), echo_debug=echo_dbg)
 
+    if args.list_disks:
+        print_banner(None)
+        print(f"\n  {bold('DISK DETECTION DIAGNOSTIC')}  (admin={is_admin()})")
+        rem = list_removable_disks(include_all_non_os=False)
+        all_d = list_removable_disks(include_all_non_os=True)
+        print(f"\n  Removable USB/SD/MMC disks ({len(rem)}):")
+        for d in rem:
+            print(f"    - {d.path}  {d.label}  ({format_bytes(d.size)})")
+        print(f"\n  All non-OS disks ({len(all_d)}):")
+        for d in all_d:
+            print(f"    - {d.path}  {d.label}  ({format_bytes(d.size)})")
+        if log_path:
+            print(dim(f"\n  Details logged to: {log_path}"))
+        sys.exit(0)
+
     target: Optional[TargetInfo] = None
     if args.target:
         p = args.target
         if p.lower().startswith(r"\\.\physicaldrive"):
-            disks = {d.path.lower(): d for d in list_removable_disks()}
+            disks = {d.path.lower(): d for d in list_removable_disks(include_all_non_os=True)}
             target = disks.get(p.lower())
             if target is None:
-                print(red(f"Device not found in safe removable disk list: {p}"))
+                print(red(f"Device not found or is a protected OS/system disk: {p}"))
                 sys.exit(1)
         elif os.path.isfile(p):
             target = TargetInfo(os.path.abspath(p), False, os.path.basename(p), os.path.getsize(p))
